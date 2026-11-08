@@ -148,6 +148,21 @@ async function tomarCampania(): Promise<string | null> {
   return null;
 }
 
+/**
+ * ¿Queda alguna campaña con envíos pendientes, tenga o no el lease tomado?
+ *
+ * 🔴 No es lo mismo que `tomarCampania() === null`: ésa devuelve null también cuando
+ * el lease lo tiene otro worker. Es la pregunta que hay que hacer antes de apagar la
+ * bandera del cron por minuto.
+ */
+export async function hayTandaEnCurso(): Promise<boolean> {
+  const c = await prisma.campania.findFirst({
+    where: { estado: "ENVIANDO", envios: { some: { estado: "ENCOLADO" } } },
+    select: { id: true },
+  });
+  return c !== null;
+}
+
 async function renovarLease(campaniaId: string) {
   await prisma.campania.update({
     where: { id: campaniaId },
@@ -324,12 +339,19 @@ export async function arrancarCola(campaniaId?: string): Promise<void> {
   const t0 = Date.now();
   for (let intento = 1; intento <= INTENTOS; intento++) {
     let error: string | null = null;
+    // 🔑 Cuando el despacho vuelve sin error hay que anotar QUÉ contestaron: el 8-nov-2026 los
+    // `cadena-cortada` traían `ultimoError null` y 4,5 s (3 × la espera de confirmar), o sea una
+    // respuesta inmediata, siempre después de 4 relevos, y sin este dato no se sabía de quién.
+    let status: number | null = null;
+    let vercelError: string | null = null;
     try {
-      await fetch(`${appUrl}/api/campanias/procesar-cola?secret=${encodeURIComponent(secret)}`, {
+      const res = await fetch(`${appUrl}/api/campanias/procesar-cola?secret=${encodeURIComponent(secret)}`, {
         method: "POST",
         headers: { "x-encadenado": "1" },
         signal: AbortSignal.timeout(DISPATCH_MS),
       });
+      status = res.status;
+      vercelError = res.headers.get("x-vercel-error");
     } catch (e) {
       // Un abort acá es lo NORMAL —el sucesor tarda 45s en contestar— así que no
       // dice nada por sí solo. Se guarda para el log del final y se confirma abajo.
@@ -359,6 +381,8 @@ export async function arrancarCola(campaniaId?: string): Promise<void> {
       await registrarCola("cadena-cortada", campaniaId, {
         intentos: intento,
         ultimoError: error,
+        ultimoStatus: status,
+        vercelError,
         ms: Date.now() - t0,
       });
       return;

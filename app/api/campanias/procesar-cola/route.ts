@@ -1,5 +1,6 @@
 import { after } from "next/server";
-import { procesarCola, arrancarCola, registrarCola } from "@/lib/email/cola";
+import { procesarCola, arrancarCola, registrarCola, hayTandaEnCurso } from "@/lib/email/cola";
+import { accionBandera, apagarBandera, prenderBandera } from "@/lib/email/bandera-cola";
 import { encolarProgramadas } from "@/lib/email/programadas";
 
 export const maxDuration = 60;
@@ -28,7 +29,20 @@ export async function POST(req: Request) {
   // que es lo único que hace que la request salga de verdad en serverless.
   // Con el id: así el dispatch puede confirmar que el sucesor tomó el lease, en
   // vez de dar por buena una request que quizá murió en un cold start.
-  if (r.continuar) after(() => arrancarCola(r.campaniaId ?? undefined));
+  //
+  // 🔑 La bandera del cron por minuto se escribe ACÁ y en ningún otro lado: toda tanda pasa por
+  // esta ruta, así que no hay un camino de encolado que se la pueda olvidar. Va EN PARALELO con
+  // la posta (`Promise.all`) para no comerle tiempo al presupuesto de la invocación.
+  const accion = accionBandera(r);
+  if (r.continuar || accion) {
+    after(() =>
+      Promise.all([
+        r.continuar ? arrancarCola(r.campaniaId ?? undefined) : null,
+        accion === "prender" ? prenderBandera() : null,
+        accion === "revisar" ? hayTandaEnCurso().then((hay) => (hay ? undefined : apagarBandera())) : null,
+      ]),
+    );
+  }
 
   // La fila de la invocación va ANTES de responder, no en el `after`: es la que
   // dice cuánto tardó el lote de verdad, y es contra ese número que se calibra el

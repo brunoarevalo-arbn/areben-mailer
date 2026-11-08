@@ -212,12 +212,20 @@ hacían falta.** `costeMaximoInvocacion()` hace la cuenta y
 `probar-cadena-cola.ts` la pone en rojo — verificado mutando la reserva a la
 forma vieja: `aire -4000 ms`.
 
-⚠️ **`maxDuration = 60` es el techo del plan `hobby`, no una perilla.** Y por lo
-mismo **no hay Vercel Cron por minuto** (es Pro; en Hobby es 1 por día).
+⚠️ El proyecto está en **Pro** (`maxDuration = 60` quedó de cuando era Hobby: subirlo
+obliga a rehacer la cuenta de `costeMaximoInvocacion`).
 
-🔴 **El respaldo NO es "cada 15 min".** Medido el 14-ago-2026 sobre las últimas 12
-corridas de `cron.yml`: mediana **75 min**, peor caso **2 h 12**. Si una cadena se
-corta y nadie mira, media campaña espera eso.
+🔴 **La cadena se corta sola: 4 relevos y corte, siempre** (medido el 8-nov-2026 en
+los dos masivos del Cyber: 48 cortes). Los tres intentos vuelven al instante
+(4,5 s = 3 × la espera de confirmar). El `cadena-cortada` ahora anota `ultimoStatus`
+y `vercelError`: es lo que falta para saber quién corta.
+
+🔑 **La retoma `/api/cron/retomar-cola`, cada minuto** (8-nov-2026). Lee una bandera
+en **Blob** (`lib/email/bandera-cola.ts`) y sin tanda se va **sin tocar Postgres**
+—⛔ ninguna consulta antes de ese `if`: Neon se paga por compute despierto—. La
+bandera la refresca el worker (`procesar-cola`) en cada invocación con trabajo, se
+cae sola a los 10 min, y ⛔ `sin-trabajo` no la apaga sin preguntar: también sale
+cuando el lease lo tiene otro. Lo fija `scripts/probar-retomar-cola.ts`.
 
 **La bitácora de la cola vive en la base** (`EventoCola`,
 `scripts/add-evento-cola.ts`), y se lee con:
