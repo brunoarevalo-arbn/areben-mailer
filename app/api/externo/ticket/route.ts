@@ -3,7 +3,7 @@
 // clienta dejó su mail.
 //
 //   POST /api/externo/ticket   header `x-ticket-key: <TICKET_KEY>`
-//   { marca: "zattia", email, ticket: TicketLocal }   (ver lib/email/ticket.ts)
+//   { marca: "zattia", email, ticket: TicketLocal, reenvio?: uuid }   (ver lib/email/ticket.ts)
 //
 // Hace dos cosas:
 //   1. Alta del contacto (`source: "pos"`). 🔴 Si ya existe ⛔ se toca: ni su
@@ -12,6 +12,13 @@
 //   2. Encola el run de la automation `TICKET` de la marca, con el ticket en
 //      `triggerData`. Uno por venta: el `ventaId` deduplica, así que el monitor
 //      puede reintentar sin miedo a mandar dos comprobantes.
+//
+//   `reenvio` (24-dic-2026): alguien apretó «Enviar» o «Reenviar» en el monitor. El
+//   uuid es de ESE toque y entra en la deduplicación: el mismo toque dos veces es un
+//   solo mail, y otro toque es otro mail, al mismo mail o a uno corregido. Vuelve en la
+//   respuesta: así el monitor sabe que este deploy lo entendió. Como hay una persona
+//   mirando, una casilla que rebotó o se quejó se contesta (`motivo`), ⛔ se encola
+//   para que el procesador la saltee callado.
 //
 // 🔑 La llave va en un HEADER, ⛔ en la URL: una URL queda en los logs de Vercel
 // y del monitor. Falla CERRADO: sin `TICKET_KEY` cargada, todo es 401.
@@ -25,6 +32,7 @@ import { prisma } from "@/lib/prisma";
 import { leerTicket } from "@/lib/email/ticket";
 
 const MAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function llaveValida(recibida: string | null): boolean {
   const esperada = process.env.TICKET_KEY;
@@ -50,6 +58,9 @@ export async function POST(req: Request) {
   const leido = leerTicket(body.ticket);
   if (!leido.ok) return Response.json({ error: leido.error }, { status: 400 });
   const { ticket } = leido;
+  const reenvio = body.reenvio == null ? null : String(body.reenvio).toLowerCase();
+  if (reenvio !== null && !UUID.test(reenvio)) return Response.json({ error: "reenvio inválido (uuid)" }, { status: 400 });
+  const eco = reenvio ? { reenvio } : {};
 
   const cuenta = await prisma.cuenta.findUnique({ where: { slug: marca }, select: { id: true } });
   if (!cuenta) return Response.json({ error: `marca desconocida: ${marca}` }, { status: 400 });
@@ -68,7 +79,11 @@ export async function POST(req: Request) {
     select: { id: true, esperaHoras: true },
   });
   if (!automation) {
-    return Response.json({ contacto: contacto.id, encolado: false, motivo: "la marca no tiene la automation del ticket activa" });
+    return Response.json({ contacto: contacto.id, encolado: false, motivo: "la marca no tiene la automation del ticket activa", ...eco });
+  }
+  // Los dos estados que el procesador saltea para un ticket (`puedeRecibir`).
+  if (reenvio && (contacto.estado === "REBOTADO" || contacto.estado === "SPAM")) {
+    return Response.json({ contacto: contacto.id, encolado: false, motivo: contacto.estado === "SPAM" ? "spam" : "rebotado", ...eco });
   }
 
   // Uno por venta. El lock de la transacción serializa dos llamadas con el mismo
@@ -77,7 +92,14 @@ export async function POST(req: Request) {
   const r = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"ticket:" + ticket.ventaId}))`;
     const previo = await tx.automationRun.findFirst({
-      where: { automationId: automation.id, triggerData: { path: ["ticket", "ventaId"], equals: ticket.ventaId } },
+      where: {
+        automationId: automation.id,
+        AND: [
+          { triggerData: { path: ["ticket", "ventaId"], equals: ticket.ventaId } },
+          // Sin `reenvio`, cualquier envío de la venta cuenta: el reintento del monitor ⛔ duplica lo que ya se envió a mano.
+          ...(reenvio ? [{ triggerData: { path: ["reenvio"], equals: reenvio } }] : []),
+        ],
+      },
       select: { id: true },
     });
     if (previo) return { runId: previo.id, nuevo: false };
@@ -86,7 +108,7 @@ export async function POST(req: Request) {
         automationId: automation.id,
         contactoId: contacto.id,
         proximoAt: new Date(Date.now() + automation.esperaHoras * 3600_000),
-        triggerData: { origen: "pos", ticket } as object,
+        triggerData: { origen: "pos", ticket, ...eco } as object,
       },
       select: { id: true },
     });
@@ -96,7 +118,7 @@ export async function POST(req: Request) {
   // Que salga ya y no con el cron de 15 minutos: la clienta todavía está en el local.
   if (r.nuevo && automation.esperaHoras === 0) after(() => pincharProcesador());
 
-  return Response.json({ contacto: contacto.id, encolado: r.nuevo, runId: r.runId, ...(r.nuevo ? {} : { motivo: "ya estaba encolado" }) });
+  return Response.json({ contacto: contacto.id, encolado: r.nuevo, runId: r.runId, ...eco, ...(r.nuevo ? {} : { motivo: "ya estaba encolado" }) });
 }
 
 async function pincharProcesador() {
